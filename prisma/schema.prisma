@@ -844,3 +844,16 @@ model SalesTarget {
   amount    Int      @default(0)
   updatedAt DateTime @default(now()) @updatedAt
 }
+
+// 社長の経営ボード（旧 claude.ai アーティファクト「神谷商会 経営ボード」の共有DBをそのまま移したもの）
+// collection ＋ docId で1件。中身(data)は JSON 文字列。社長だけが読み書きできる（src/lib/ceo/access.ts）
+model CeoDoc {
+  collection String
+  docId      String
+  data       String   @default("{}")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@id([collection, docId])
+  @@index([collection])
+}

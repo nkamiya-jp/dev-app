@@ -17,6 +17,11 @@ export async function middleware(request: NextRequest) {
     return NextResponse.next();
   }
 
+  // 経営ボードの API は合言葉（Bearer）でも呼べる。中身の確認はルート側（src/lib/ceo/access.ts）で必ず行う
+  if (pathname.startsWith("/api/ceo/") && request.headers.get("authorization")?.startsWith("Bearer ")) {
+    return NextResponse.next();
+  }
+
   // 静的ファイルはスルー
   if (pathname.includes(".")) {
     return NextResponse.next();

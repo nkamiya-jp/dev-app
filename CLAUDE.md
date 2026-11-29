@@ -51,3 +51,10 @@
 ## PWA
 - `public/sw.js` の `CACHE_NAME`（crm-vN）を上げると、有効化時に開いているタブを自動リロードして最新版を配る。UIを大きく変えたら上げる。
 - localhost でもSWが古いバンドルを掴むことがある。検証時はSW解除＋キャッシュ削除してから確認する。
+
+## 経営ボード（社長ページ）
+- 社長ページ上部の「経営ボード」（今日・ロードマップ・PJT・タスク・予定）。もとは claude.ai のアーティファクト「神谷商会 経営ボード」で、データの形はそのまま移した。
+- データは `CeoDoc` テーブル（collection＋docId＋JSON）。コレクション名は `src/lib/ceo/store.ts` の `CEO_COLLECTIONS`。テーブルは `ensureCeoTables()` が初回に作る（`scripts/ceo/add_ceo_tables.mjs` でも作れる）。予定だけは会社カレンダー（`CompanyEvent`、公開範囲「社長のみ」）に入れる。
+- API は `/api/ceo/*`（board / docs/[collection]/[id] / events / import）。必ず `denyUnlessCeo` を通す：ログイン中の社長、または `Authorization: Bearer <CEO_API_TOKEN>`（Vercel の環境変数。未設定ならこの経路は閉じる。Claude（Duet）から書き込むためのもの）。
+- 取り込みは画面の「データ取り込み」か `POST /api/ceo/import`。同じ id は上書き・変化なしは飛ばす・予定は同じ日＋同じタイトルを飛ばすので、何度流してもよい。
+- このリポジトリは公開なので、経営ボードの中身（取り込み用JSONなど）は絶対にコミットしない。

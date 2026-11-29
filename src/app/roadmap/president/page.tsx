@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { GOAL_STATUSES, QUARTER_STYLE, quarterOfMonth } from "@/lib/roadmap/goal-rules";
 import { PersonGoals, type GoalsData } from "../person-goals";
+import { CeoBoard } from "./ceo-board";
 
 interface MemberRow { id: string; name: string; role: string | null; permission: string; goalCount: number }
 interface Resp extends GoalsData {
@@ -67,10 +68,12 @@ export default function PresidentPage() {
   const qBiz = biz.filter((b) => b.grain === "四半期");
 
   return (
-    <div className="space-y-4 max-w-5xl">
+    <div className="space-y-4 max-w-6xl">
       <h2 className="text-2xl font-bold">
         社長ページ <span className="text-sm font-normal text-gray-500">社長だけが見られます</span>
       </h2>
+
+      <CeoBoard />
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <Card className="bg-white shadow-sm">
