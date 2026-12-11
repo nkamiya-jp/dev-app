@@ -10,7 +10,17 @@ export async function GET(request: NextRequest) {
   if (!v) return unauthorized();
   if (v.isPart) return forbidden("売上の数字は表示できません");
   const weeks = Math.min(52, Math.max(4, Number(request.nextUrl.searchParams.get("weeks")) || 12));
-  return Response.json(await getAmzUsSummary(weeks));
+  try {
+    return Response.json(await getAmzUsSummary(weeks));
+  } catch (e) {
+    console.error("amazon-us summary", e);
+    const msg = e instanceof Error ? e.message : String(e);
+    const noTable = /no such table/i.test(msg);
+    return Response.json(
+      { error: noTable ? "Amazon USAの表がまだありません（scripts/create_amazon_us_tables.mjs を実行してください）" : `読み込めませんでした：${msg.slice(0, 300)}` },
+      { status: 500 },
+    );
+  }
 }
 
 // POST /api/amazon-us  週次テンプレートCSV（SKU用 か キャンペーン用）をそのまま本文で送る
