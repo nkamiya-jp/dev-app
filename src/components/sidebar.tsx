@@ -35,6 +35,7 @@ import {
   House,
   Megaphone,
   Building2,
+  Globe,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -95,6 +96,7 @@ const navSections: { label: string; items: NavItem[] }[] = [
       { href: "/shipments", label: "出荷", icon: Truck },
       { href: "/labels", label: "ラベル印刷", icon: Tags },
       { href: "/sales", label: "月次売上", icon: Coins, need: "sales" },
+      { href: "/amazon-us", label: "Amazon USA 週次", icon: Globe, need: "sales" },
     ],
   },
   {

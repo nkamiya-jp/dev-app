@@ -266,6 +266,7 @@ model Product {
   monthlyProductions  MonthlyProduction[]
 
   @@index([ownerContactId])
+  amzUsSkus       AmzUsSku[]
 }
 
 // OEM見積の履歴（見積を出した時点の原価を控える）
@@ -844,3 +845,52 @@ model SalesTarget {
   amount    Int      @default(0)
   updatedAt DateTime @default(now()) @updatedAt
 }
+
+// ===== Amazon USA（週次の推移）=====
+// 数字は Turso にだけ入る。CSV（Cowork が毎週作る）を /amazon-us から取り込む
+
+// 出品（SKU）と hub の商品のひも付け
+model AmzUsSku {
+  sku       String   @id
+  asin      String?
+  title     String?
+  productId String?
+  product   Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  fbaFeeUsd Float?   // 手数料がCSVにない週の見積もり用（1個あたりのFBA手数料）
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// 週（月曜はじまり YYYY-MM-DD）× SKU
+model AmzUsWeek {
+  weekStart  String
+  sku        String
+  unitsSold  Int      @default(0)
+  salesUsd   Float    @default(0)
+  feesUsd    Float?   // Amazonの手数料合計（紹介料＋FBA）。空なら見積もり
+  available  Int?
+  inbound    Int?
+  adSpendUsd Float    @default(0)
+  adSalesUsd Float    @default(0)
+  adClicks   Int      @default(0)
+  adOrders   Int      @default(0)
+  updatedAt  DateTime @updatedAt
+
+  @@id([weekStart, sku])
+}
+
+// 週 × 広告キャンペーン
+model AmzUsCampaignWeek {
+  weekStart      String
+  campaign       String
+  dailyBudgetUsd Float?
+  spendUsd       Float    @default(0)
+  salesUsd       Float    @default(0)
+  clicks         Int      @default(0)
+  orders         Int      @default(0)
+  updatedAt      DateTime @updatedAt
+
+  @@id([weekStart, campaign])
+}
+
