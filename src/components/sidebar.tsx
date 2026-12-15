@@ -113,6 +113,7 @@ const navSections: { label: string; items: NavItem[] }[] = [
     items: [
       { href: "/products", label: "商品", icon: Package },
       { href: "/price-list", label: "価格表", icon: ListChecks },
+      { href: "/overseas-prices", label: "海外価格", icon: Globe },
       { href: "/jan", label: "JAN台帳", icon: Barcode },
       { href: "/materials", label: "資材", icon: Layers },
       { href: "/contacts", label: "顧客", icon: Users },
