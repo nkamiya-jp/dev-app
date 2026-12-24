@@ -1,588 +1,630 @@
 "use client";
 
-import { useEffect, useState, useCallback, useMemo } from "react";
-import { Badge } from "@/components/ui/badge";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { TASK_STATUSES } from "@/lib/task-status";
+import { cn } from "@/lib/utils";
 import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { getDevelopmentStatusLabel, getDevelopmentStatusColor } from "@/lib/development-status";
-import Link from "next/link";
-import { ChevronDown, ChevronRight, ZoomIn, ZoomOut, Trash2 } from "lucide-react";
+  EVERYONE,
+  TASK_STATE,
+  addDays,
+  assigneeNames,
+  buildRows,
+  chartRange,
+  counts,
+  diffDays,
+  isDueThisWeek,
+  md,
+  monthHeaders,
+  phoneGroups,
+  shiftSpan,
+  taskSpan,
+  taskState,
+  toYmd,
+  todayYmd,
+  weekday,
+  type Focus,
+  type GanttMilestone,
+  type GanttProject,
+  type GanttTask,
+  type ProjectRow,
+} from "@/lib/gantt";
 
-interface Milestone {
-  id: string;
-  title: string;
-  date: string;
-  done: boolean;
+interface Member { id: string; name: string; type: string }
+
+type Scale = "month" | "day";
+const CELL: Record<Scale, number> = { month: 6, day: 28 }; // 1日の幅(px)
+const LEFT = 340; // 左の列の幅(px)
+const COLLAPSE_KEY = "gantt-collapsed-projects";
+
+type Drag =
+  | { kind: "task"; id: string; mode: "move" | "start" | "end"; x: number; span: { start: string; end: string } }
+  | { kind: "milestone"; id: string; mode: "move"; x: number; span: { start: string; end: string } };
+
+// 編集画面で開いているもの。id が無ければ新しいやること
+type EditTask = Partial<GanttTask> & { developmentId: string | null };
+
+async function send(url: string, method: string, body?: unknown): Promise<boolean> {
+  try {
+    const res = await fetch(url, {
+      method,
+      ...(body !== undefined && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+    });
+    if (res.ok) return true;
+  } catch {}
+  alert("保存できませんでした。もう一度お試しください。");
+  return false;
 }
 
-interface Project {
-  id: string;
-  title: string;
-  status: string;
-  startDate: string | null;
-  releasedDate: string | null;
-  createdAt: string;
-  milestones: Milestone[];
+function Assignee({ name }: { name: string | null }) {
+  return assigneeNames(name).length ? (
+    <span className="shrink-0 rounded bg-gray-100 px-1.5 py-0.5 text-[11px] text-gray-700">{name}</span>
+  ) : (
+    <span className="shrink-0 rounded border border-dashed border-red-400 px-1.5 py-0.5 text-[11px] text-red-600">担当 未定</span>
+  );
 }
-
-interface Task {
-  id: string;
-  title: string;
-  status: string;
-  assignee: string | null;
-  priority: string;
-  startDate: string | null;
-  dueDate: string | null;
-  createdAt: string;
-  developmentId: string | null;
-}
-
-interface Member {
-  id: string;
-  name: string;
-  color: string;
-}
-
-type ViewScale = "week" | "month";
-
-// バーやマイルストーンをドラッグ中の状態
-type DragState = {
-  kind: "task" | "milestone";
-  id: string;
-  mode: "move" | "start" | "end";
-  startX: number;
-  origStart: number; // 開始の日オフセット
-  origEnd: number;   // 終了の日オフセット
-} | null;
 
 export default function GanttPage() {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [tasks, setTasks] = useState<Task[]>([]);
+  const [projects, setProjects] = useState<GanttProject[] | null>(null);
+  const [tasks, setTasks] = useState<GanttTask[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [scale, setScale] = useState<ViewScale>("week");
-  const [drag, setDrag] = useState<DragState>(null);
-  const [delta, setDelta] = useState(0);
-  const [editMs, setEditMs] = useState<Milestone | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [me, setMe] = useState("");
+  const [error, setError] = useState("");
 
-  const loadData = useCallback(async () => {
-    const [projRes, tasksRes, membersRes] = await Promise.all([
-      fetch("/api/developments"),
-      fetch("/api/tasks"),
-      fetch("/api/members"),
-    ]);
-    setProjects(await projRes.json());
-    setTasks(await tasksRes.json());
-    setMembers(await membersRes.json());
+  const [focus, setFocus] = useState<Focus>("all");
+  const [person, setPerson] = useState(EVERYONE);
+  const [showDone, setShowDone] = useState(false);
+  const [scale, setScale] = useState<Scale>("month");
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [farOpen, setFarOpen] = useState<Set<string>>(new Set()); // 「まだ先」を開いているプロジェクト
+
+  const [editTask, setEditTask] = useState<EditTask | null>(null);
+  const [editMs, setEditMs] = useState<GanttMilestone | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [drag, setDrag] = useState<Drag | null>(null);
+  const [moved, setMoved] = useState(0);
+
+  const scroller = useRef<HTMLDivElement>(null);
+  const today = todayYmd();
+  const cell = CELL[scale];
+
+  const load = useCallback(async () => {
+    try {
+      const [p, t] = await Promise.all([fetch("/api/developments"), fetch("/api/tasks")]);
+      if (!p.ok || !t.ok) throw new Error();
+      const [pj, tj] = await Promise.all([p.json(), t.json()]);
+      setProjects(pj);
+      setTasks(tj);
+      setError("");
+    } catch {
+      setError("読み込めませんでした。画面を開き直してください。");
+    }
   }, []);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    load();
+    fetch("/api/members?type=staff").then((r) => (r.ok ? r.json() : [])).then(setMembers).catch(() => {});
+    fetch("/api/roadmap/me").then((r) => (r.ok ? r.json() : null)).then((v) => v?.name && setMe(v.name)).catch(() => {});
+    try {
+      const raw = localStorage.getItem(COLLAPSE_KEY);
+      if (raw) setCollapsed(new Set(JSON.parse(raw)));
+    } catch {}
+  }, [load]);
 
-  function toggleExpand(projectId: string) {
-    setExpanded((prev) => {
+  function toggle(id: string) {
+    setCollapsed((prev) => {
       const next = new Set(prev);
-      if (next.has(projectId)) next.delete(projectId);
-      else next.add(projectId);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      try {
+        localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...next]));
+      } catch {}
       return next;
     });
   }
 
-  function expandAll() {
-    setExpanded(new Set(projects.map((p) => p.id)));
-  }
-
-  // Calculate date range
-  const { startDate, endDate, totalDays, columns } = useMemo(() => {
-    const allDates: Date[] = [];
-    const now = new Date();
-    allDates.push(now);
-
-    // 表示対象（中止以外のプロジェクトと、それに紐づくタスク）だけで期間を決める。
-    // 他所のタスクまで含めると、誰も見ない過去まで一気に伸びてしまう。
-    const shown = projects.filter((p) => p.status !== "abandoned");
-    const shownIds = new Set(shown.map((p) => p.id));
-    shown.forEach((p) => {
-      allDates.push(new Date(p.startDate ?? p.createdAt));
-      if (p.releasedDate) allDates.push(new Date(p.releasedDate));
-      (p.milestones ?? []).forEach((m) => allDates.push(new Date(m.date)));
-    });
-    tasks
-      .filter((t) => t.developmentId && shownIds.has(t.developmentId))
-      .forEach((t) => {
-        allDates.push(new Date(t.startDate ?? t.createdAt));
-        if (t.dueDate) allDates.push(new Date(t.dueDate));
-      });
-
-    let minDate = new Date(Math.min(...allDates.map((d) => d.getTime())));
-    let maxDate = new Date(Math.max(...allDates.map((d) => d.getTime())));
-
-    // Add padding
-    minDate = new Date(minDate);
-    minDate.setDate(minDate.getDate() - 7);
-    maxDate = new Date(maxDate);
-    maxDate.setDate(maxDate.getDate() + 14);
-
-    // Snap to start of week (Monday)
-    const day = minDate.getDay();
-    minDate.setDate(minDate.getDate() - ((day + 6) % 7));
-
-    const totalDays = Math.ceil((maxDate.getTime() - minDate.getTime()) / (1000 * 60 * 60 * 24));
-
-    // Generate columns
-    const cols: { label: string; date: Date; isToday: boolean; isWeekend: boolean }[] = [];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    for (let i = 0; i < totalDays; i++) {
-      const d = new Date(minDate);
-      d.setDate(d.getDate() + i);
-      const dayOfWeek = d.getDay();
-      cols.push({
-        label: `${d.getMonth() + 1}/${d.getDate()}`,
-        date: d,
-        isToday: d.toDateString() === today.toDateString(),
-        isWeekend: dayOfWeek === 0 || dayOfWeek === 6,
-      });
-    }
-
-    return { startDate: minDate, endDate: maxDate, totalDays, columns: cols };
+  // 出しているプロジェクトのタスクだけを数える（案件のタスクなどは混ぜない）
+  const projectTasks = useMemo(() => {
+    const ids = new Set((projects ?? []).filter((p) => p.status === "active" || p.status === "paused").map((p) => p.id));
+    return tasks.filter((t) => t.developmentId && ids.has(t.developmentId));
   }, [projects, tasks]);
-
-  function dayOffset(dateStr: string): number {
-    const d = new Date(dateStr);
-    return Math.floor((d.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24));
-  }
-
-  function getMemberColor(assignee: string | null): string {
-    if (!assignee) return "#9ca3af";
-    return members.find((m) => m.name === assignee)?.color || "#3b82f6";
-  }
-
-  const cellWidth = scale === "week" ? 32 : 12;
-
-  // 日オフセット → "YYYY-MM-DD"
-  function offsetToDate(offset: number): string {
-    const d = new Date(startDate);
-    d.setDate(d.getDate() + offset);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  }
-
-  // ドラッグ確定時に日付を保存する
-  const commitDrag = useCallback(
-    async (st: NonNullable<DragState>, moved: number) => {
-      if (st.kind === "milestone") {
-        await fetch("/api/milestones", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: st.id, date: offsetToDate(st.origStart + moved) }),
-        });
-      } else {
-        const patch: Record<string, string> = {};
-        if (st.mode === "move") {
-          patch.startDate = offsetToDate(st.origStart + moved);
-          patch.dueDate = offsetToDate(st.origEnd + moved);
-        } else if (st.mode === "start") {
-          // 開始が終了を追い越さないようにする
-          const ns = Math.min(st.origStart + moved, st.origEnd);
-          patch.startDate = offsetToDate(ns);
-        } else {
-          const ne = Math.max(st.origEnd + moved, st.origStart);
-          patch.dueDate = offsetToDate(ne);
-        }
-        await fetch("/api/tasks", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: st.id, ...patch }),
-        });
-      }
-      loadData();
-    },
-    // offsetToDate は startDate に依存
-    [startDate, loadData]
+  const n = useMemo(() => counts(projectTasks, today), [projectTasks, today]);
+  const rows = useMemo(
+    () => buildRows(projects ?? [], projectTasks, { today, focus, person, showDone }),
+    [projects, projectTasks, today, focus, person, showDone]
   );
+  const range = useMemo(() => chartRange(rows, today, scale === "month" ? 120 : 28), [rows, today, scale]);
+  const months = useMemo(() => monthHeaders(range.start, range.days), [range]);
+  const width = range.days * cell;
+  const x = (ymd: string) => diffDays(range.start, ymd) * cell;
 
-  // ドラッグ中は window でマウスを追う
+  // 担当の選択肢：スタッフ＋すでに担当に入っている外部の人
+  const people = useMemo(() => {
+    const names = new Set(members.map((m) => m.name));
+    projectTasks.forEach((t) => assigneeNames(t.assignee).forEach((a) => names.add(a)));
+    if (me) names.delete(me);
+    return [...names];
+  }, [members, projectTasks, me]);
+
+  // 開いたとき・拡大したときは、今日が左寄りに見える位置へ
+  const ready = projects !== null;
+  useEffect(() => {
+    if (ready && scroller.current) scroller.current.scrollLeft = Math.max(diffDays(range.start, today) * cell - 60, 0);
+    // 範囲が変わるたびに動かすと操作の邪魔になるので、表示の切替時だけ
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, scale]);
+
+  // ドラッグ（PC）。動かさずに離したらクリックとして編集を開く
   useEffect(() => {
     if (!drag) return;
-    let moved = 0;
-    function onMove(e: MouseEvent) {
-      moved = Math.round((e.clientX - drag!.startX) / cellWidth);
-      setDelta(moved);
-    }
-    function onUp() {
-      const st = drag!;
+    let d = 0;
+    const onMove = (e: MouseEvent) => {
+      d = Math.round((e.clientX - drag.x) / cell);
+      setMoved(d);
+    };
+    const onUp = async () => {
       setDrag(null);
-      setDelta(0);
-      if (moved !== 0) {
-        commitDrag(st, moved);
-      } else if (st.kind === "milestone") {
-        // 動かさずに離した = クリック → 編集を開く
-        const ms = projects.flatMap((p) => p.milestones ?? []).find((m) => m.id === st.id);
-        if (ms) setEditMs(ms);
+      setMoved(0);
+      if (d === 0) {
+        if (drag.kind === "task") setEditTask(tasks.find((t) => t.id === drag.id) ?? null);
+        else setEditMs((projects ?? []).flatMap((p) => p.milestones).find((m) => m.id === drag.id) ?? null);
+        return;
       }
-    }
+      const s = shiftSpan(drag.span, drag.mode, d);
+      const ok =
+        drag.kind === "task"
+          ? await send("/api/tasks", "PUT", { id: drag.id, startDate: s.start, dueDate: s.end })
+          : await send("/api/milestones", "PUT", { id: drag.id, date: s.start });
+      if (ok) load();
+    };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     return () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [drag, cellWidth, commitDrag, projects]);
+  }, [drag, cell, tasks, projects, load]);
 
-  // ドラッグ中のプレビュー用オフセット
-  function previewShift(kind: "task" | "milestone", id: string, edge: "start" | "end") {
-    if (!drag || drag.kind !== kind || drag.id !== id) return 0;
-    if (drag.mode === "move") return delta;
-    if (drag.mode === "start" && edge === "start") return delta;
-    if (drag.mode === "end" && edge === "end") return delta;
-    return 0;
+  async function saveTask(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!editTask) return;
+    const f = new FormData(e.currentTarget);
+    const text = (k: string) => String(f.get(k) ?? "").trim() || null;
+    const startDate = text("startDate");
+    const dueDate = text("dueDate");
+    if (startDate && dueDate && startDate > dueDate) {
+      alert("期限は開始日以降にしてください。");
+      return;
+    }
+    const body = {
+      title: text("title"),
+      status: text("status") ?? "todo",
+      assignee: text("assignee"),
+      description: text("description"),
+      startDate,
+      dueDate,
+    };
+    setSaving(true);
+    const ok = editTask.id
+      ? await send("/api/tasks", "PUT", { id: editTask.id, ...body })
+      : await send("/api/tasks", "POST", { ...body, developmentId: text("developmentId"), completed: body.status === "done" });
+    setSaving(false);
+    if (!ok) return;
+    setEditTask(null);
+    load();
+  }
+
+  async function removeTask() {
+    if (!editTask?.id || !confirm(`「${editTask.title}」を削除しますか？`)) return;
+    if (!(await send(`/api/tasks?id=${editTask.id}`, "DELETE"))) return;
+    setEditTask(null);
+    load();
   }
 
   async function saveMilestone(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!editMs) return;
-    const form = new FormData(e.currentTarget);
+    const f = new FormData(e.currentTarget);
     setSaving(true);
-    try {
-      await fetch("/api/milestones", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: editMs.id,
-          title: form.get("title"),
-          date: form.get("date"),
-          done: form.get("done") === "on",
-        }),
-      });
-      setEditMs(null);
-      loadData();
-    } finally {
-      setSaving(false);
-    }
+    const ok = await send("/api/milestones", "PUT", {
+      id: editMs.id,
+      title: f.get("title"),
+      date: f.get("date"),
+      done: f.get("done") === "on",
+    });
+    setSaving(false);
+    if (!ok) return;
+    setEditMs(null);
+    load();
   }
 
   async function removeMilestone() {
-    if (!editMs) return;
-    await fetch(`/api/milestones?id=${editMs.id}`, { method: "DELETE" });
+    if (!editMs || !confirm(`「${editMs.title}」を削除しますか？`)) return;
+    if (!(await send(`/api/milestones?id=${editMs.id}`, "DELETE"))) return;
     setEditMs(null);
-    loadData();
+    load();
   }
 
-  // Group columns by month for header
-  const monthHeaders = useMemo(() => {
-    const headers: { label: string; span: number }[] = [];
-    let currentMonth = "";
-    columns.forEach((col) => {
-      const month = `${col.date.getFullYear()}/${col.date.getMonth() + 1}月`;
-      if (month !== currentMonth) {
-        headers.push({ label: month, span: 1 });
-        currentMonth = month;
-      } else {
-        headers[headers.length - 1].span++;
-      }
-    });
-    return headers;
-  }, [columns]);
+  if (error && !projects) return <div className="p-6 text-gray-500">{error}</div>;
+  if (!projects) return <div className="p-6 text-gray-400">読み込み中...</div>;
 
-  // 中止したプロジェクトは表示しない
-  const activeProjects = projects.filter((p) => p.status !== "abandoned");
-
-  if (projects.length === 0) {
-    return (
-      <div className="space-y-4">
-        <h2 className="text-2xl font-bold">ガントチャート</h2>
-        <p className="text-gray-500">
-          プロジェクトがありません。
-          <Link href="/development" className="text-blue-600 hover:underline ml-1">プロジェクトを作成 →</Link>
-        </p>
-      </div>
-    );
-  }
+  const focusButtons: { key: Focus; label: string; count: number; on: string }[] = [
+    { key: "late", label: "遅れ", count: n.late, on: "border-red-600 bg-red-600 text-white" },
+    { key: "week", label: "今週まで", count: n.week, on: "border-blue-600 bg-blue-600 text-white" },
+    { key: "unassigned", label: "担当 未定", count: n.unassigned, on: "border-gray-800 bg-gray-800 text-white" },
+  ];
+  const openProjects = projects.filter((p) => p.status === "active" || p.status === "paused");
+  const newTask = (developmentId: string | null) => setEditTask({ developmentId, status: "todo", assignee: null });
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-2xl font-bold">ガントチャート</h2>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={expandAll}>
-            すべて展開
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setScale(scale === "week" ? "month" : "week")}
+        <Button size="sm" onClick={() => newTask(openProjects[0]?.id ?? null)} disabled={!openProjects.length}>
+          <Plus className="mr-1 size-4" /> やることを追加
+        </Button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        {focusButtons.map((b) => (
+          <button
+            key={b.key}
+            onClick={() => setFocus(focus === b.key ? "all" : b.key)}
+            aria-pressed={focus === b.key}
+            className={cn(
+              "rounded-md border bg-white px-3 py-1.5 text-sm",
+              focus === b.key ? b.on : b.key === "late" && b.count > 0 ? "border-red-300 text-red-700" : "text-gray-700"
+            )}
           >
-            {scale === "week" ? <ZoomOut className="size-4 mr-1" /> : <ZoomIn className="size-4 mr-1" />}
-            {scale === "week" ? "縮小" : "拡大"}
-          </Button>
+            {b.label} <b className="ml-1">{b.count}</b>
+          </button>
+        ))}
+        <select
+          value={person}
+          onChange={(e) => setPerson(e.target.value)}
+          aria-label="担当で絞り込む"
+          className="rounded-md border bg-white px-2 py-1.5 text-sm"
+        >
+          <option value={EVERYONE}>全員</option>
+          {me && <option value={me}>自分（{me}）</option>}
+          {people.map((p) => <option key={p} value={p}>{p}</option>)}
+        </select>
+        <label className="flex items-center gap-1 text-sm text-gray-600">
+          <input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} />
+          完了も表示
+        </label>
+        <div className="ml-auto hidden overflow-hidden rounded-md border md:inline-flex">
+          {(["month", "day"] as const).map((s) => (
+            <button
+              key={s}
+              onClick={() => setScale(s)}
+              className={cn("px-3 py-1.5 text-sm", scale === s ? "bg-primary text-primary-foreground" : "bg-white text-gray-600")}
+            >
+              {s === "month" ? "半年" : "日ごと"}
+            </button>
+          ))}
         </div>
       </div>
 
-      <div className="bg-white shadow-sm rounded-xl border overflow-auto max-h-[calc(100vh-140px)]">
-        <div className="flex">
-          {/* Left panel - row labels */}
-          <div className="sticky left-0 z-10 bg-white border-r min-w-[240px] shrink-0">
-            {/* Month header placeholder */}
-            <div className="h-8 border-b bg-gray-50" />
-            {/* Day header placeholder */}
-            <div className="h-8 border-b bg-gray-50 flex items-center px-3">
-              <span className="text-xs font-medium text-gray-500">プロジェクト / タスク</span>
-            </div>
+      {rows.length === 0 ? (
+        <div className="rounded-xl border bg-white py-10 text-center text-sm text-gray-500">
+          {openProjects.length === 0 ? (
+            <>進行中のプロジェクトがありません。<Link href="/development" className="text-blue-600 hover:underline">プロジェクトを追加</Link></>
+          ) : (
+            "あてはまるやることはありません"
+          )}
+        </div>
+      ) : (
+        <>
+          <PhoneList rows={rows} today={today} onOpen={setEditTask} onAdd={newTask} />
 
-            {activeProjects.map((project) => {
-              const projectTasks = tasks.filter((t) => t.developmentId === project.id);
-              const isExpanded = expanded.has(project.id);
-              return (
-                <div key={project.id}>
-                  {/* Project row */}
-                  <div
-                    className="h-10 border-b flex items-center px-2 gap-1 cursor-pointer hover:bg-gray-50 font-medium text-sm"
-                    onClick={() => toggleExpand(project.id)}
-                  >
-                    {projectTasks.length > 0 ? (
-                      isExpanded ? <ChevronDown className="size-4 text-gray-400 shrink-0" /> : <ChevronRight className="size-4 text-gray-400 shrink-0" />
-                    ) : (
-                      <span className="w-4 shrink-0" />
-                    )}
-                    <Link href={`/development/${project.id}`} className="text-blue-700 hover:underline truncate" onClick={(e) => e.stopPropagation()}>
-                      {project.title}
-                    </Link>
-                    <Badge className={`ml-auto text-xs shrink-0 ${getDevelopmentStatusColor(project.status)}`}>
-                      {getDevelopmentStatusLabel(project.status)}
-                    </Badge>
-                  </div>
-                  {/* Task rows */}
-                  {isExpanded && projectTasks.map((task) => (
-                    <div key={task.id} className="h-8 border-b flex items-center pl-8 pr-2 gap-2 text-xs text-gray-600">
-                      <span className="truncate flex-1">{task.title}</span>
-                      {task.assignee && (
-                        <span
-                          className="shrink-0 w-2 h-2 rounded-full"
-                          style={{ backgroundColor: getMemberColor(task.assignee) }}
-                          title={task.assignee}
-                        />
-                      )}
+          <div ref={scroller} className="hidden max-h-[calc(100vh-170px)] overflow-auto rounded-xl border bg-white shadow-sm md:block">
+            <div className="relative" style={{ width: LEFT + width }}>
+              {/* 見出し（月・日） */}
+              <div className="sticky top-0 z-30 flex border-b bg-gray-50">
+                <div className="sticky left-0 z-10 flex shrink-0 items-center border-r bg-gray-50 px-3 text-xs text-gray-500" style={{ width: LEFT }}>
+                  プロジェクト／やること・担当
+                </div>
+                <div className="relative" style={{ width, height: scale === "day" ? 48 : 32 }}>
+                  {months.map((m) => (
+                    <div key={m.key} className="absolute top-0 h-full border-l px-1.5 pt-1.5 text-xs font-medium text-gray-600" style={{ left: m.from * cell, width: m.span * cell }}>
+                      {m.span * cell > 28 && m.label}
                     </div>
                   ))}
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Right panel - chart
-              幅を実寸で持たせないと、期間が長いとき横スクロールできず見切れる */}
-          <div className="shrink-0" style={{ width: totalDays * cellWidth }}>
-            {/* Month header */}
-            <div className="h-8 border-b bg-gray-50 flex">
-              {monthHeaders.map((mh, i) => (
-                <div
-                  key={i}
-                  className="border-r text-xs font-medium text-gray-500 flex items-center justify-center"
-                  style={{ width: mh.span * cellWidth }}
-                >
-                  {mh.label}
-                </div>
-              ))}
-            </div>
-            {/* Day header */}
-            <div className="h-8 border-b bg-gray-50 flex">
-              {columns.map((col, i) => (
-                <div
-                  key={i}
-                  className={`border-r text-center text-xs flex items-center justify-center shrink-0 ${
-                    col.isToday ? "bg-blue-100 font-bold text-blue-700" : col.isWeekend ? "bg-gray-100 text-gray-400" : "text-gray-500"
-                  }`}
-                  style={{ width: cellWidth }}
-                >
-                  {scale === "week" ? col.date.getDate() : ""}
-                </div>
-              ))}
-            </div>
-
-            {/* Rows */}
-            {activeProjects.map((project) => {
-              const projectTasks = tasks.filter((t) => t.developmentId === project.id);
-              const isExpanded = expanded.has(project.id);
-
-              // プロジェクトのバー: 開始日 → 完了日（未設定ならタスクの最終期限）
-              const projectStart = dayOffset(project.startDate ?? project.createdAt);
-              let projectEndDate = project.releasedDate;
-              if (!projectEndDate) {
-                const taskDueDates = projectTasks.filter((t) => t.dueDate).map((t) => new Date(t.dueDate!).getTime());
-                if (taskDueDates.length > 0) projectEndDate = new Date(Math.max(...taskDueDates)).toISOString();
-              }
-              const projectEnd = projectEndDate ? dayOffset(projectEndDate) : projectStart + 7;
-              const projectWidth = Math.max(projectEnd - projectStart, 1);
-
-              return (
-                <div key={project.id}>
-                  {/* Project bar */}
-                  <div className="h-10 border-b relative flex items-center" style={{ width: totalDays * cellWidth }}>
-                    {/* Background grid */}
-                    {columns.map((col, i) => (
-                      <div
-                        key={i}
-                        className={`absolute top-0 bottom-0 border-r ${col.isToday ? "bg-blue-50" : col.isWeekend ? "bg-gray-50" : ""}`}
-                        style={{ left: i * cellWidth, width: cellWidth }}
-                      />
-                    ))}
-                    {/* Bar */}
-                    <div
-                      className="absolute h-5 rounded-sm opacity-80"
-                      style={{
-                        left: projectStart * cellWidth,
-                        width: projectWidth * cellWidth,
-                        backgroundColor: "#3b82f6",
-                      }}
-                    />
-                    {/* マイルストーン（◆）クリックで編集、ドラッグで日付変更 */}
-                    {(project.milestones ?? []).map((ms) => {
-                      const msOffset = dayOffset(ms.date) + previewShift("milestone", ms.id, "start");
-                      const isDragging = drag?.kind === "milestone" && drag.id === ms.id;
+                  {scale === "day" &&
+                    Array.from({ length: range.days }, (_, i) => {
+                      const d = addDays(range.start, i);
+                      const off = weekday(d) === 0 || weekday(d) === 6;
                       return (
-                        <div
-                          key={ms.id}
-                          className="absolute z-20 p-1.5 -m-1.5 cursor-pointer active:cursor-grabbing"
-                          style={{ left: msOffset * cellWidth + cellWidth / 2 - 5 }}
-                          title={`${ms.title}（${new Date(ms.date).toLocaleDateString("ja-JP")}）｜クリックで編集、ドラッグで日付変更`}
-                          onMouseDown={(ev) => {
-                            ev.preventDefault();
-                            ev.stopPropagation();
-                            setDrag({
-                              kind: "milestone",
-                              id: ms.id,
-                              mode: "move",
-                              startX: ev.clientX,
-                              origStart: dayOffset(ms.date),
-                              origEnd: dayOffset(ms.date),
-                            });
-                          }}
-                        >
-                          <div
-                            className={`w-2.5 h-2.5 rotate-45 border-2 hover:scale-125 transition-transform ${isDragging ? "ring-2 ring-blue-400" : ""} ${ms.done ? "bg-green-500 border-green-600" : "bg-amber-400 border-amber-600"}`}
-                          />
+                        <div key={d} className={cn("absolute bottom-0 text-center text-[11px]", d === today ? "font-bold text-red-600" : off ? "text-gray-400" : "text-gray-600")} style={{ left: i * cell, width: cell }}>
+                          {Number(d.slice(8))}
                         </div>
                       );
                     })}
-                  </div>
+                  <span className="absolute bottom-0 -translate-x-1/2 rounded-t bg-red-600 px-1 text-[10px] text-white" style={{ left: x(today) + cell / 2 }}>今日</span>
+                </div>
+              </div>
 
-                  {/* Task bars */}
-                  {isExpanded && projectTasks.map((task) => {
-                    // 開始日があればそれを使う。無ければ従来どおり作成日から。
-                    const taskStart = dayOffset(task.startDate ?? task.createdAt);
-                    const taskEnd = task.dueDate ? dayOffset(task.dueDate) : taskStart + 3;
-                    const taskWidth = Math.max(taskEnd - taskStart, 1);
-                    const isDone = task.status === "done";
-                    const color = getMemberColor(task.assignee);
+              {/* 背景の線（月の区切り・今日） */}
+              <div className="pointer-events-none absolute inset-y-0" style={{ left: LEFT, width }}>
+                {months.map((m) => <div key={m.key} className="absolute inset-y-0 border-l border-gray-200" style={{ left: m.from * cell }} />)}
+                <div className="absolute inset-y-0 z-10 w-px bg-red-500" style={{ left: x(today) + cell / 2 }} />
+              </div>
 
-                    return (
-                      <div key={task.id} className="h-8 border-b relative flex items-center" style={{ width: totalDays * cellWidth }}>
-                        {columns.map((col, i) => (
-                          <div
-                            key={i}
-                            className={`absolute top-0 bottom-0 border-r ${col.isToday ? "bg-blue-50" : col.isWeekend ? "bg-gray-50" : ""}`}
-                            style={{ left: i * cellWidth, width: cellWidth }}
-                          />
-                        ))}
-                        {(() => {
-                          // ドラッグ中は見た目だけ先に動かす
-                          const s = taskStart + previewShift("task", task.id, "start");
-                          const e = taskEnd + previewShift("task", task.id, "end");
-                          const w = Math.max(e - s, 1);
-                          const isDragging = drag?.kind === "task" && drag.id === task.id;
+              {rows.map((r) => {
+                const open = !collapsed.has(r.project.id);
+                return (
+                  <div key={r.project.id}>
+                    <div className="flex h-10 border-b bg-gray-50/80">
+                      <div className="sticky left-0 z-20 flex shrink-0 items-center gap-1.5 border-r bg-gray-50 px-2" style={{ width: LEFT }}>
+                        <button onClick={() => toggle(r.project.id)} aria-label={open ? "閉じる" : "開く"} className="rounded p-0.5 text-gray-500 hover:bg-gray-200">
+                          {open ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
+                        </button>
+                        <Link href={`/development/${r.project.id}`} className="min-w-0 truncate text-sm font-bold hover:underline">{r.project.title}</Link>
+                        {r.project.status === "paused" && <span className="shrink-0 text-[11px] text-yellow-700">一時停止</span>}
+                        <span className="ml-auto flex shrink-0 items-center gap-1.5 text-[11px] text-gray-500">
+                          {r.late > 0 && <span className="rounded bg-red-600 px-1.5 py-0.5 font-medium text-white">遅れ {r.late}</span>}
+                          {r.total > 0 ? `${r.done}/${r.total} 完了` : "やることが未登録"}
+                          <button onClick={() => newTask(r.project.id)} aria-label={`${r.project.title}にやることを追加`} className="rounded p-0.5 text-gray-500 hover:bg-gray-200">
+                            <Plus className="size-4" />
+                          </button>
+                        </span>
+                      </div>
+                      <div className="relative" style={{ width }}>
+                        {r.span && (
+                          <div className="absolute top-[17px] h-1.5 rounded-full bg-gray-300" style={{ left: Math.max(x(r.span.start), 0), width: Math.max(x(r.span.end) + cell - Math.max(x(r.span.start), 0), cell) }} />
+                        )}
+                        {r.project.milestones.map((m) => {
+                          const date = toYmd(m.date);
+                          if (!date || x(date) < 0) return null;
+                          const shift = drag?.kind === "milestone" && drag.id === m.id ? moved : 0;
                           return (
-                            <div
-                              className={`absolute h-4 rounded-sm group ${isDone ? "opacity-40" : "opacity-70"} ${isDragging ? "ring-2 ring-blue-400" : ""} cursor-grab active:cursor-grabbing`}
-                              style={{
-                                left: s * cellWidth,
-                                width: w * cellWidth,
-                                backgroundColor: color,
-                                backgroundImage: isDone
-                                  ? "repeating-linear-gradient(45deg, transparent, transparent 3px, rgba(255,255,255,0.4) 3px, rgba(255,255,255,0.4) 6px)"
-                                  : undefined,
-                              }}
-                              title={`${task.title}｜ドラッグで移動、端で期間を伸縮`}
-                              onMouseDown={(ev) => {
-                                ev.preventDefault();
-                                setDrag({ kind: "task", id: task.id, mode: "move", startX: ev.clientX, origStart: taskStart, origEnd: taskEnd });
+                            <button
+                              key={m.id}
+                              className="absolute top-2 z-10 flex items-center gap-1 whitespace-nowrap text-[11px] font-medium"
+                              style={{ left: x(date) + shift * cell + cell / 2 - 6 }}
+                              title={`${m.title}（${md(date)}）`}
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                setDrag({ kind: "milestone", id: m.id, mode: "move", x: e.clientX, span: { start: date, end: date } });
                               }}
                             >
-                              {/* 左端: 開始日を伸縮 */}
-                              <div
-                                className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize opacity-0 group-hover:opacity-100 bg-white/70 rounded-l-sm"
-                                onMouseDown={(ev) => {
-                                  ev.preventDefault();
-                                  ev.stopPropagation();
-                                  setDrag({ kind: "task", id: task.id, mode: "start", startX: ev.clientX, origStart: taskStart, origEnd: taskEnd });
-                                }}
-                              />
-                              {/* 右端: 期限を伸縮 */}
-                              <div
-                                className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize opacity-0 group-hover:opacity-100 bg-white/70 rounded-r-sm"
-                                onMouseDown={(ev) => {
-                                  ev.preventDefault();
-                                  ev.stopPropagation();
-                                  setDrag({ kind: "task", id: task.id, mode: "end", startX: ev.clientX, origStart: taskStart, origEnd: taskEnd });
-                                }}
-                              />
-                            </div>
+                              <span className={cn("m-1 size-2.5 rotate-45", m.done ? "bg-green-600" : "bg-amber-500")} />
+                              {md(date)} {m.title}
+                            </button>
                           );
-                        })()}
+                        })}
                       </div>
-                    );
-                  })}
-                </div>
-              );
-            })}
+                    </div>
+
+                    {open &&
+                      (farOpen.has(r.project.id) ? [...r.tasks, ...r.far] : r.tasks).map((t) => {
+                        const st = taskState(t, today);
+                        const base = taskSpan(t);
+                        const dragging = drag?.kind === "task" && drag.id === t.id ? drag : null;
+                        const span = base && dragging ? shiftSpan(dragging.span, dragging.mode, moved) : base;
+                        const grab = (mode: "move" | "start" | "end") => (e: React.MouseEvent) => {
+                          if (!base) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDrag({ kind: "task", id: t.id, mode, x: e.clientX, span: base });
+                        };
+                        const left = span ? Math.max(x(span.start), 0) : 0;
+                        return (
+                          <div key={t.id} className="flex h-9 border-b hover:bg-blue-50/40">
+                            <button onClick={() => setEditTask(t)} className="sticky left-0 z-20 flex shrink-0 items-center gap-2 border-r bg-white pl-8 pr-2 text-left text-sm" style={{ width: LEFT }} title={t.title}>
+                              <span className={cn("min-w-0 flex-1 truncate", st === "done" && "text-gray-400 line-through")}>{t.title}</span>
+                              <Assignee name={t.assignee} />
+                            </button>
+                            <div className="relative" style={{ width }}>
+                              {span && x(span.end) >= 0 ? (
+                                <>
+                                  <div
+                                    onMouseDown={grab("move")}
+                                    title={`${t.title}｜${TASK_STATE[st].label}｜${md(span.start)}〜${md(span.end)}`}
+                                    className={cn("group absolute top-2 h-5 cursor-grab rounded", dragging && "ring-2 ring-blue-400")}
+                                    style={{ left, width: Math.max(x(span.end) + cell - left, 6), backgroundColor: TASK_STATE[st].bar }}
+                                  >
+                                    <span onMouseDown={grab("start")} className="absolute inset-y-0 left-0 w-1.5 cursor-ew-resize rounded-l bg-white/60 opacity-0 group-hover:opacity-100" />
+                                    <span onMouseDown={grab("end")} className="absolute inset-y-0 right-0 w-1.5 cursor-ew-resize rounded-r bg-white/60 opacity-0 group-hover:opacity-100" />
+                                  </div>
+                                  <span className={cn("pointer-events-none absolute top-2 whitespace-nowrap pl-1.5 text-[11px] leading-5", st === "late" ? "font-medium text-red-600" : "text-gray-600")} style={{ left: x(span.end) + cell }}>
+                                    {st === "late" ? `${md(span.end)} 期限・遅れ` : `〜${md(span.end)}`}
+                                  </span>
+                                </>
+                              ) : (
+                                !span && <span className="absolute top-2 text-[11px] leading-5 text-gray-400" style={{ left: x(today) + cell + 4 }}>期限なし</span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                    {open && r.far.length > 0 && (
+                      <div className="flex h-8 border-b">
+                        <button
+                          onClick={() => setFarOpen((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(r.project.id)) next.delete(r.project.id);
+                            else next.add(r.project.id);
+                            return next;
+                          })}
+                          className="sticky left-0 z-20 shrink-0 border-r bg-white pl-8 text-left text-xs text-blue-600 hover:underline"
+                          style={{ width: LEFT }}
+                        >
+                          {farOpen.has(r.project.id) ? "まだ先のものを閉じる" : `まだ先の${r.far.length}件を見る`}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           </div>
-        </div>
-      </div>
 
-      <p className="text-xs text-gray-400">
-        タスクのバーはドラッグで移動、端をつまむと期間を伸縮できます。◆マイルストーンはクリックで編集、ドラッグで日付変更。
-      </p>
+          <div className="hidden flex-wrap items-center gap-x-4 gap-y-1 text-xs text-gray-500 md:flex">
+            {(["late", "in_progress", "waiting", "todo", "done"] as const).map((k) => (
+              <span key={k} className="flex items-center gap-1"><span className="h-2.5 w-4 rounded-sm" style={{ backgroundColor: TASK_STATE[k].bar }} />{TASK_STATE[k].label}</span>
+            ))}
+            <span>押すと編集、バーを引っぱると日付が変わります。</span>
+          </div>
+        </>
+      )}
 
-      {/* マイルストーン編集 */}
+      {/* やることの追加・編集 */}
+      <Dialog open={!!editTask} onOpenChange={(o) => !o && setEditTask(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{editTask?.id ? "やること" : "やることを追加"}</DialogTitle>
+          </DialogHeader>
+          {editTask && (
+            <form key={editTask.id ?? "new"} onSubmit={saveTask} className="space-y-3">
+              {editTask.id ? (
+                <p className="text-xs text-gray-500">{projects.find((p) => p.id === editTask.developmentId)?.title}</p>
+              ) : (
+                <div>
+                  <label className="text-xs text-gray-500">プロジェクト *</label>
+                  <select name="developmentId" required defaultValue={editTask.developmentId ?? ""} className="w-full rounded-md border px-3 py-2 text-sm">
+                    {openProjects.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+                  </select>
+                </div>
+              )}
+              <div>
+                <label className="text-xs text-gray-500">やること *</label>
+                <Input name="title" required defaultValue={editTask.title ?? ""} />
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {TASK_STATUSES.map((s) => (
+                  <label key={s.id} className="cursor-pointer rounded-md border py-2 text-center text-xs has-[:checked]:border-gray-900 has-[:checked]:bg-gray-900 has-[:checked]:text-white">
+                    <input type="radio" name="status" value={s.id} defaultChecked={(editTask.status ?? "todo") === s.id} className="sr-only" />
+                    {s.label}
+                  </label>
+                ))}
+              </div>
+              <div>
+                <label className="text-xs text-gray-500">担当（2人のときは「・」でつなぐ）</label>
+                <Input name="assignee" list="gantt-people" defaultValue={editTask.assignee ?? ""} placeholder="未定" />
+                <datalist id="gantt-people">
+                  {[me, ...people].filter(Boolean).map((p) => <option key={p} value={p} />)}
+                </datalist>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-xs text-gray-500">開始</label>
+                  <Input name="startDate" type="date" defaultValue={toYmd(editTask.startDate) ?? ""} />
+                </div>
+                <div>
+                  <label className="text-xs text-gray-500">期限</label>
+                  <Input name="dueDate" type="date" defaultValue={toYmd(editTask.dueDate) ?? ""} />
+                </div>
+              </div>
+              <div>
+                <label className="text-xs text-gray-500">メモ（止まっている理由・待っていること）</label>
+                <textarea name="description" rows={2} defaultValue={editTask.description ?? ""} className="w-full resize-y rounded-md border px-3 py-2 text-sm" />
+              </div>
+              <div className="flex gap-2">
+                <Button type="submit" className="flex-1" disabled={saving}>{saving ? "保存中..." : "保存"}</Button>
+                {editTask.id && (
+                  <Button type="button" variant="outline" onClick={removeTask} className="text-red-600" aria-label="削除"><Trash2 className="size-4" /></Button>
+                )}
+              </div>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* 節目（◆）の編集 */}
       <Dialog open={!!editMs} onOpenChange={(o) => !o && setEditMs(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>マイルストーンを編集</DialogTitle>
+            <DialogTitle>節目</DialogTitle>
           </DialogHeader>
           {editMs && (
-            <form onSubmit={saveMilestone} className="space-y-3">
+            <form key={editMs.id} onSubmit={saveMilestone} className="space-y-3">
               <div>
                 <label className="text-xs text-gray-500">名称 *</label>
                 <Input name="title" required defaultValue={editMs.title} />
               </div>
               <div>
                 <label className="text-xs text-gray-500">日付 *</label>
-                <Input name="date" type="date" required defaultValue={editMs.date.split("T")[0]} />
+                <Input name="date" type="date" required defaultValue={toYmd(editMs.date) ?? ""} />
               </div>
               <label className="flex items-center gap-2 text-sm">
                 <input type="checkbox" name="done" defaultChecked={editMs.done} />
                 達成済み
               </label>
               <div className="flex gap-2">
-                <Button type="submit" className="flex-1" disabled={saving}>
-                  {saving ? "保存中..." : "保存"}
-                </Button>
-                <Button type="button" variant="outline" onClick={removeMilestone} className="text-red-600">
-                  <Trash2 className="size-4" />
-                </Button>
+                <Button type="submit" className="flex-1" disabled={saving}>{saving ? "保存中..." : "保存"}</Button>
+                <Button type="button" variant="outline" onClick={removeMilestone} className="text-red-600" aria-label="削除"><Trash2 className="size-4" /></Button>
               </div>
             </form>
           )}
         </DialogContent>
       </Dialog>
+    </div>
+  );
+}
+
+// スマホ：横長の表は見づらいので、急ぐ順の一覧で出す
+function PhoneList({ rows, today, onOpen, onAdd }: {
+  rows: ProjectRow[];
+  today: string;
+  onOpen: (t: GanttTask) => void;
+  onAdd: (projectId: string) => void;
+}) {
+  const groups = phoneGroups(rows, today);
+  const empty = rows.filter((r) => r.total === 0);
+  const [far, setFar] = useState(false);
+  return (
+    <div className="space-y-4 md:hidden">
+      {groups.map((g) => (
+        <section key={g.key}>
+          <h3 className={cn("mb-1 flex items-center justify-between text-sm font-bold", g.key === "late" && "text-red-600")}>
+            {g.label} {g.items.length}
+            {g.key === "far" && (
+              <button onClick={() => setFar(!far)} className="px-2 py-1 text-xs font-normal text-blue-600">{far ? "閉じる" : "見る"}</button>
+            )}
+          </h3>
+          <div className={cn("divide-y rounded-xl border bg-white", g.key === "far" && !far && "hidden")}>
+            {g.items.map(({ task, project }) => {
+              const st = taskState(task, today);
+              const due = toYmd(task.dueDate);
+              return (
+                <button key={task.id} onClick={() => onOpen(task)} className="block w-full px-3 py-2.5 text-left">
+                  <span className="flex items-start gap-2">
+                    <span className={cn("min-w-0 flex-1 text-sm font-medium", st === "done" && "text-gray-400 line-through")}>{task.title}</span>
+                    <span className={cn("shrink-0 text-xs", st === "late" ? "font-bold text-red-600" : isDueThisWeek(task, today) ? "font-bold" : "text-gray-500")}>
+                      {due ? `${md(due)}まで` : ""}
+                    </span>
+                  </span>
+                  <span className="mt-1 flex items-center gap-1.5">
+                    <Assignee name={task.assignee} />
+                    <span className={cn("shrink-0 rounded px-1.5 py-0.5 text-[11px]", TASK_STATE[st].chip)}>{TASK_STATE[st].label}</span>
+                    <span className="min-w-0 truncate text-[11px] text-gray-500">{project.title}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      ))}
+      {empty.length > 0 && (
+        <section>
+          <h3 className="mb-1 text-sm font-bold">やることが未登録のプロジェクト</h3>
+          <div className="divide-y rounded-xl border bg-white">
+            {empty.map((r) => (
+              <button key={r.project.id} onClick={() => onAdd(r.project.id)} className="flex w-full items-center justify-between px-3 py-2.5 text-left text-sm">
+                {r.project.title}
+                <span className="text-xs text-blue-600">追加する</span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 }
