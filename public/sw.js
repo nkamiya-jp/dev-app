@@ -1,5 +1,5 @@
 // バージョンを上げると activate 時に旧キャッシュを一掃する
-const CACHE_NAME = "crm-v13";
+const CACHE_NAME = "crm-v14";
 const OFFLINE_URL = "/offline";
 
 // オフライン時のフォールバック用に最小限だけ precache
@@ -20,20 +20,9 @@ self.addEventListener("activate", (event) => {
       await Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)));
       await self.clients.claim();
 
-      // 新しい SW が有効化されたら、開いているタブを最新へ自動リロードする。
-      // これにより「自動更新が入る前の古いバンドルに固まった端末」も、
-      // 次回アクセス時に手動リロードなしで最新化される（無限ループはしない：
-      // sw.js を書き換えたときだけ activate が走り、リロード後は最新 SW 配下で再 activate しないため）。
-      const clients = await self.clients.matchAll({ type: "window" });
-      for (const client of clients) {
-        if ("navigate" in client) {
-          try {
-            await client.navigate(client.url);
-          } catch (_) {
-            /* 別オリジン等で navigate 不可なら無視 */
-          }
-        }
-      }
+      // ここで client.navigate() を待ってはいけない。有効化が終わるまで画面の読み込みは止められるので、
+      // 「有効化は再読込の完了待ち／再読込は有効化の完了待ち」になり、開いているタブが数分固まる。
+      // 開いているタブの再読込は、画面側（src/components/pwa-register.tsx の controllerchange とビルドID監視）が行う。
     })()
   );
 });
